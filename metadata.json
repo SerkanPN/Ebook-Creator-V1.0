@@ -1,0 +1,6 @@
+{
+  "name": "E-Kitap Stüdyosu - PDF Ebook Creator",
+  "description": "Profesyonel PDF e-kitap oluşturucu, kapak tasarımı, bölüm editörü ve anında PDF dışa aktarma stüdyosu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

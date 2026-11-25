@@ -1,0 +1,278 @@
+import { PageSize } from '../types/ebook';
+
+export interface PageSizeSpec {
+  id: PageSize;
+  label: string;
+  shortLabel: string;
+  inchesLabel: string;
+  widthInches: number;
+  heightInches: number;
+  widthMm: number;
+  heightMm: number;
+  baseWordsPerPage: number;
+  isKdp: boolean;
+  isPoster?: boolean;
+  ratioLabel?: string;
+  recommendedFor: string;
+}
+
+export const PAGE_SIZE_SPECS: PageSizeSpec[] = [
+  {
+    id: 'KDP_7x10',
+    label: 'Kindle KDP 7" × 10" — Yemek & Görselli Kitap (177.8 × 254 mm)',
+    shortLabel: 'KDP 7" × 10" (Cookbook)',
+    inchesLabel: '7" × 10"',
+    widthInches: 7,
+    heightInches: 10,
+    widthMm: 177.8,
+    heightMm: 254.0,
+    baseWordsPerPage: 340,
+    isKdp: true,
+    recommendedFor: 'Yemek kitapları, fotoğraflı baskılar',
+  },
+  {
+    id: 'KDP_8x10',
+    label: 'Kindle KDP 8" × 10" — Premium Albüm & Rehber (203.2 × 254 mm)',
+    shortLabel: 'KDP 8" × 10" (Illustrated)',
+    inchesLabel: '8" × 10"',
+    widthInches: 8,
+    heightInches: 10,
+    widthMm: 203.2,
+    heightMm: 254.0,
+    baseWordsPerPage: 380,
+    isKdp: true,
+    recommendedFor: 'Geniş görselli tarif kitapları ve albümler',
+  },
+  {
+    id: 'KDP_8_5x11',
+    label: 'Kindle KDP 8.5" × 11" — Büyük Boy Edisyon (215.9 × 279.4 mm)',
+    shortLabel: 'KDP 8.5" × 11" (Large)',
+    inchesLabel: '8.5" × 11"',
+    widthInches: 8.5,
+    heightInches: 11,
+    widthMm: 215.9,
+    heightMm: 279.4,
+    baseWordsPerPage: 430,
+    isKdp: true,
+    recommendedFor: 'Masaüstü yemek kitapları ve çalışma kılavuzları',
+  },
+  {
+    id: 'KDP_6x9',
+    label: 'Kindle KDP 6" × 9" — Standart Trade Paperback (152.4 × 228.6 mm)',
+    shortLabel: 'KDP 6" × 9" (Trade)',
+    inchesLabel: '6" × 9"',
+    widthInches: 6,
+    heightInches: 9,
+    widthMm: 152.4,
+    heightMm: 228.6,
+    baseWordsPerPage: 280,
+    isKdp: true,
+    recommendedFor: 'Amazon KDP en popüler standart kitap boyutu',
+  },
+  {
+    id: 'KDP_5_5x8_5',
+    label: 'Kindle KDP 5.5" × 8.5" — Digest Boyut (139.7 × 215.9 mm)',
+    shortLabel: 'KDP 5.5" × 8.5" (Digest)',
+    inchesLabel: '5.5" × 8.5"',
+    widthInches: 5.5,
+    heightInches: 8.5,
+    widthMm: 139.7,
+    heightMm: 215.9,
+    baseWordsPerPage: 250,
+    isKdp: true,
+    recommendedFor: 'Kompakt rehberler ve denemeler',
+  },
+  {
+    id: 'KDP_5x8',
+    label: 'Kindle KDP 5" × 8" — Cep Boy / Roman (127 × 203.2 mm)',
+    shortLabel: 'KDP 5" × 8" (Pocket)',
+    inchesLabel: '5" × 8"',
+    widthInches: 5,
+    heightInches: 8,
+    widthMm: 127.0,
+    heightMm: 203.2,
+    baseWordsPerPage: 220,
+    isKdp: true,
+    recommendedFor: 'Roman, öykü ve şiir kitapları',
+  },
+
+  // POSTER SIZES (shortest edge >= 40 inches, native 300 DPI print specs)
+  {
+    id: 'Poster_2x3',
+    label: 'Poster 2:3 — 40" × 60" (12000 × 18000 px @ 300 DPI)',
+    shortLabel: 'Poster 2:3 (40" × 60" · 300 DPI)',
+    inchesLabel: '40" × 60"',
+    widthInches: 40,
+    heightInches: 60,
+    widthMm: 1016.0,
+    heightMm: 1524.0,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '2:3',
+    recommendedFor: 'Dev boy 2:3 duvar posteri (min 40 inç, 300 DPI baskı)',
+  },
+  {
+    id: 'Poster_4x5',
+    label: 'Poster 4:5 — 40" × 50" (12000 × 15000 px @ 300 DPI)',
+    shortLabel: 'Poster 4:5 (40" × 50" · 300 DPI)',
+    inchesLabel: '40" × 50"',
+    widthInches: 40,
+    heightInches: 50,
+    widthMm: 1016.0,
+    heightMm: 1270.0,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '4:5',
+    recommendedFor: 'Galeri çerçeveli 4:5 poster (min 40 inç, 300 DPI baskı)',
+  },
+  {
+    id: 'Poster_11x14',
+    label: 'Poster 11:14 — 44" × 56" (13200 × 16800 px @ 300 DPI)',
+    shortLabel: 'Poster 11:14 (44" × 56" · 300 DPI)',
+    inchesLabel: '44" × 56"',
+    widthInches: 44,
+    heightInches: 56,
+    widthMm: 1117.6,
+    heightMm: 1422.4,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '11:14',
+    recommendedFor: 'Klasik 11:14 sergi posteri (min 44 inç, 300 DPI baskı)',
+  },
+  {
+    id: 'Poster_3x4',
+    label: 'Poster 3:4 — 42" × 56" (12600 × 16800 px @ 300 DPI)',
+    shortLabel: 'Poster 3:4 (42" × 56" · 300 DPI)',
+    inchesLabel: '42" × 56"',
+    widthInches: 42,
+    heightInches: 56,
+    widthMm: 1066.8,
+    heightMm: 1422.4,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '3:4',
+    recommendedFor: 'Standart 3:4 dikey sanat baskısı (min 42 inç, 300 DPI)',
+  },
+  {
+    id: 'Poster_5x7',
+    label: 'Poster 5:7 — 40" × 56" (12000 × 16800 px @ 300 DPI)',
+    shortLabel: 'Poster 5:7 (40" × 56" · 300 DPI)',
+    inchesLabel: '40" × 56"',
+    widthInches: 40,
+    heightInches: 56,
+    widthMm: 1016.0,
+    heightMm: 1422.4,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '5:7',
+    recommendedFor: 'Avrupa 5:7 duvar baskısı (min 40 inç, 300 DPI)',
+  },
+  {
+    id: 'Poster_7x10',
+    label: 'Poster 7:10 — 42" × 60" (12600 × 18000 px @ 300 DPI)',
+    shortLabel: 'Poster 7:10 (42" × 60" · 300 DPI)',
+    inchesLabel: '42" × 60"',
+    widthInches: 42,
+    heightInches: 60,
+    widthMm: 1066.8,
+    heightMm: 1524.0,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '7:10',
+    recommendedFor: 'Birebir tezhip oranlı 7:10 poster (min 42 inç, 300 DPI)',
+  },
+  {
+    id: 'Poster_ISO',
+    label: 'Poster ISO A0+ (1:√2) — 40" × 56.6" (12000 × 16970 px @ 300 DPI)',
+    shortLabel: 'Poster ISO (40" × 56.6" · 300 DPI)',
+    inchesLabel: '40" × 56.6"',
+    widthInches: 40,
+    heightInches: 56.57,
+    widthMm: 1016.0,
+    heightMm: 1436.9,
+    baseWordsPerPage: 340,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: 'ISO 1:√2',
+    recommendedFor: 'Uluslararası ISO A-serisi büyük boy poster (min 40 inç, 300 DPI)',
+  },
+  {
+    id: 'Poster_1x1',
+    label: 'Poster 1:1 Kare — 40" × 40" (12000 × 12000 px @ 300 DPI)',
+    shortLabel: 'Poster 1:1 (40" × 40" · 300 DPI)',
+    inchesLabel: '40" × 40"',
+    widthInches: 40,
+    heightInches: 40,
+    widthMm: 1016.0,
+    heightMm: 1016.0,
+    baseWordsPerPage: 300,
+    isKdp: false,
+    isPoster: true,
+    ratioLabel: '1:1',
+    recommendedFor: 'Kare galeri çerçeve posteri (40×40 inç, 300 DPI)',
+  },
+
+  {
+    id: 'A4',
+    label: 'A4 Standart (210 × 297 mm)',
+    shortLabel: 'A4 (210 × 297 mm)',
+    inchesLabel: '8.27" × 11.69"',
+    widthInches: 8.27,
+    heightInches: 11.69,
+    widthMm: 210,
+    heightMm: 297,
+    baseWordsPerPage: 450,
+    isKdp: false,
+    recommendedFor: 'Dijital PDF dağıtım ve baskı',
+  },
+  {
+    id: 'Letter',
+    label: 'US Letter (215.9 × 279.4 mm)',
+    shortLabel: 'US Letter',
+    inchesLabel: '8.5" × 11"',
+    widthInches: 8.5,
+    heightInches: 11,
+    widthMm: 215.9,
+    heightMm: 279.4,
+    baseWordsPerPage: 400,
+    isKdp: false,
+    recommendedFor: 'Kuzey Amerika standart dijital PDF',
+  },
+  {
+    id: 'Trade',
+    label: '6" × 9" Klasik Kitap (152.4 × 228.6 mm)',
+    shortLabel: '6" × 9" Klasik',
+    inchesLabel: '6" × 9"',
+    widthInches: 6,
+    heightInches: 9,
+    widthMm: 152.4,
+    heightMm: 228.6,
+    baseWordsPerPage: 280,
+    isKdp: true,
+    recommendedFor: 'Standart basılı kitap',
+  },
+];
+
+export function getPageSizeSpec(size?: PageSize): PageSizeSpec {
+  return (
+    PAGE_SIZE_SPECS.find((s) => s.id === size) ||
+    PAGE_SIZE_SPECS.find((s) => s.id === 'KDP_7x10')!
+  );
+}
+
+export function getPixelDimensionsForDpi(
+  spec: PageSizeSpec,
+  dpi: number = 300
+): { widthPx: number; heightPx: number; dpi: number } {
+  return {
+    widthPx: Math.round(spec.widthInches * dpi),
+    heightPx: Math.round(spec.heightInches * dpi),
+    dpi,
+  };
+}
