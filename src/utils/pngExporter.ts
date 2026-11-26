@@ -14,9 +14,15 @@ export interface ExportableBookPage {
   label: string;
   shortKindLabel: string;
   filename: string;
+  svgFilename: string;
   chapterIndex?: number;
   tocSliceIndex?: number;
   chapterId?: string;
+}
+
+export interface TextMeasurerContext {
+  font: string;
+  measureText: (text: string) => { width: number };
 }
 
 export interface PngHeaderInfo {
@@ -182,7 +188,7 @@ export function readPngHeaderInfo(pngBytes: Uint8Array): PngHeaderInfo {
   return info;
 }
 
-function sanitizeFilenameSlug(raw: string): string {
+export function sanitizeFilenameSlug(raw: string): string {
   return (raw || 'Page')
     .replace(/\([^)]*\)/g, '')
     .normalize('NFKD')
@@ -192,7 +198,7 @@ function sanitizeFilenameSlug(raw: string): string {
     .slice(0, 46) || 'Page';
 }
 
-function splitDishTitle(fullTitle: string): { primary: string; paren?: string } {
+export function splitDishTitle(fullTitle: string): { primary: string; paren?: string } {
   const match = (fullTitle || '').match(/^(.+?)\s*(\([^)]+\))\s*$/);
   if (match) {
     return { primary: match[1].trim(), paren: match[2].trim() };
@@ -200,7 +206,7 @@ function splitDishTitle(fullTitle: string): { primary: string; paren?: string } 
   return { primary: (fullTitle || '').trim() };
 }
 
-function splitNumberedSteps(text: string): string[] {
+export function splitNumberedSteps(text: string): string[] {
   const normalized = text.replace(/\s+(?=\d+\.\s)/g, '\n');
   return normalized
     .split('\n')
@@ -219,13 +225,15 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
 
   if (project.layout.includeCover) {
     pageNum++;
+    const base = `${String(pageNum).padStart(3, '0')}_Cover`;
     pages.push({
       index: pageNum - 1,
       pageNum,
       kind: 'cover',
       label: isEnglish ? 'Cover Page' : 'Kapak Sayfası',
       shortKindLabel: isEnglish ? 'Cover' : 'Kapak',
-      filename: `${String(pageNum).padStart(3, '0')}_Cover.png`,
+      filename: `${base}.png`,
+      svgFilename: `${base}.svg`,
     });
   }
 
@@ -233,6 +241,7 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
     const tocPageCount = Math.max(1, Math.ceil(project.chapters.length / TOC_ENTRIES_PER_PAGE));
     for (let t = 0; t < tocPageCount; t++) {
       pageNum++;
+      const base = `${String(pageNum).padStart(3, '0')}_Table_of_Contents_${t + 1}`;
       pages.push({
         index: pageNum - 1,
         pageNum,
@@ -245,7 +254,8 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
             ? 'Table of Contents'
             : 'İçindekiler',
         shortKindLabel: isEnglish ? 'TOC' : 'İçindekiler',
-        filename: `${String(pageNum).padStart(3, '0')}_Table_of_Contents_${t + 1}.png`,
+        filename: `${base}.png`,
+        svgFilename: `${base}.svg`,
       });
     }
   }
@@ -254,6 +264,7 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
     const slug = sanitizeFilenameSlug(ch.title);
     if (isRecipeSpread) {
       pageNum++;
+      const leftBase = `${String(pageNum).padStart(3, '0')}_${slug}_Left`;
       pages.push({
         index: pageNum - 1,
         pageNum,
@@ -262,10 +273,12 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
         chapterId: ch.id,
         label: `${ch.title} — ${isEnglish ? 'Left Artwork Poster' : 'Sol Görsel Poster'}`,
         shortKindLabel: isEnglish ? 'Artwork' : 'Sol Görsel',
-        filename: `${String(pageNum).padStart(3, '0')}_${slug}_Left.png`,
+        filename: `${leftBase}.png`,
+        svgFilename: `${leftBase}.svg`,
       });
 
       pageNum++;
+      const rightBase = `${String(pageNum).padStart(3, '0')}_${slug}_Right`;
       pages.push({
         index: pageNum - 1,
         pageNum,
@@ -274,10 +287,12 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
         chapterId: ch.id,
         label: `${ch.title} — ${isEnglish ? 'Right Recipe Poster' : 'Sağ Tarif Poster'}`,
         shortKindLabel: isEnglish ? 'Recipe' : 'Sağ Tarif',
-        filename: `${String(pageNum).padStart(3, '0')}_${slug}_Right.png`,
+        filename: `${rightBase}.png`,
+        svgFilename: `${rightBase}.svg`,
       });
     } else {
       pageNum++;
+      const chBase = `${String(pageNum).padStart(3, '0')}_${slug}`;
       pages.push({
         index: pageNum - 1,
         pageNum,
@@ -286,7 +301,8 @@ export function getRenderableBookPages(project: EbookProject): ExportableBookPag
         chapterId: ch.id,
         label: `${idx + 1}. ${ch.title}`,
         shortKindLabel: isEnglish ? 'Chapter' : 'Bölüm',
-        filename: `${String(pageNum).padStart(3, '0')}_${slug}.png`,
+        filename: `${chBase}.png`,
+        svgFilename: `${chBase}.svg`,
       });
     }
   });
@@ -318,7 +334,7 @@ function loadCanvasImage(url: string): Promise<HTMLImageElement | null> {
   return promise;
 }
 
-function resolveHeadingFontFamily(headingFont?: string): string {
+export function resolveHeadingFontFamily(headingFont?: string): string {
   switch (headingFont) {
     case 'Plus Jakarta Sans':
       return '"Plus Jakarta Sans", Inter, system-ui, sans-serif';
@@ -331,7 +347,7 @@ function resolveHeadingFontFamily(headingFont?: string): string {
   }
 }
 
-function resolveBodyFontFamily(bodyFont?: string): string {
+export function resolveBodyFontFamily(bodyFont?: string): string {
   switch (bodyFont) {
     case 'Plus Jakarta Sans':
       return '"Plus Jakarta Sans", Inter, system-ui, sans-serif';
@@ -344,7 +360,7 @@ function resolveBodyFontFamily(bodyFont?: string): string {
   }
 }
 
-async function ensureFontsLoaded(project: EbookProject): Promise<void> {
+export async function ensureFontsLoaded(project: EbookProject): Promise<void> {
   if (typeof document === 'undefined' || !('fonts' in document)) return;
   try {
     await document.fonts.ready;
@@ -362,7 +378,7 @@ async function ensureFontsLoaded(project: EbookProject): Promise<void> {
   }
 }
 
-function getBackgroundImagesForPage(
+export function getBackgroundImagesForPage(
   images: EbookImage[],
   pageNum: number,
   chapterId?: string,
@@ -443,13 +459,13 @@ function parseBoldRuns(text: string): RichSpan[] {
   return spans;
 }
 
-interface WrappedRichLine {
+export interface WrappedRichLine {
   tokens: { text: string; bold: boolean; width: number }[];
   totalWidth: number;
 }
 
-function wrapRichParagraph(
-  ctx: CanvasRenderingContext2D,
+export function wrapRichParagraph(
+  ctx: TextMeasurerContext,
   text: string,
   maxWidth: number,
   fontPx: number,
@@ -543,8 +559,8 @@ function drawWrappedRichLines(
   return y;
 }
 
-function wrapPlainLines(
-  ctx: CanvasRenderingContext2D,
+export function wrapPlainLines(
+  ctx: TextMeasurerContext,
   text: string,
   maxWidth: number
 ): string[] {

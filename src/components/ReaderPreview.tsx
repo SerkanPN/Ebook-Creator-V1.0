@@ -6,6 +6,7 @@ import {
   Printer,
   FileCode,
   FileImage,
+  PenTool,
   Image as ImageIcon,
   Sparkles,
   Clock,
@@ -26,6 +27,7 @@ import {
   getRenderableBookPages,
   renderBookPageToPngBlob,
 } from '../utils/pngExporter';
+import { renderBookPageToSvgBlob } from '../utils/svgExporter';
 
 interface ReaderPreviewProps {
   project: EbookProject;
@@ -34,6 +36,7 @@ interface ReaderPreviewProps {
   onOpenImageManager: () => void;
   onOpenPresetModal: () => void;
   onOpenPngExport?: () => void;
+  onOpenSvgExport?: () => void;
   onChangePageSize?: (size: PageSize) => void;
   onNotify?: (text: string, type: 'success' | 'error') => void;
   isGeneratingPdf: boolean;
@@ -75,6 +78,7 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
   onOpenImageManager,
   onOpenPresetModal,
   onOpenPngExport,
+  onOpenSvgExport,
   onChangePageSize,
   onNotify,
   isGeneratingPdf,
@@ -86,7 +90,10 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
   const pageAspectRatio = `${sizeSpec.widthMm} / ${sizeSpec.heightMm}`;
   const aspectScale = Math.min(1, (sizeSpec.heightInches / sizeSpec.widthInches) / (10 / 7));
   const cq = (val: number) => `${(val * aspectScale).toFixed(3)}cqw`;
-  const [exportingPngPageNum, setExportingPngPageNum] = useState<number | null>(null);
+  const [exportingState, setExportingState] = useState<{
+    pageNum: number;
+    format: 'png' | 'svg';
+  } | null>(null);
   const exportablePages = useMemo(() => getRenderableBookPages(project), [project]);
 
   const bookLabels = {
@@ -244,10 +251,10 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
   };
 
   const handleQuickDownloadPng = async (pageNum: number) => {
-    if (exportingPngPageNum !== null) return;
+    if (exportingState !== null) return;
     const target = exportablePages.find((p) => p.pageNum === pageNum);
     if (!target) return;
-    setExportingPngPageNum(pageNum);
+    setExportingState({ pageNum, format: 'png' });
     try {
       const blob = await renderBookPageToPngBlob(project, target, exportablePages, PRINT_DPI);
       downloadBlobFile(blob, target.filename);
@@ -259,17 +266,37 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
       console.error('Quick PNG export error:', err);
       onNotify?.('PNG dışa aktarımı sırasında hata oluştu.', 'error');
     } finally {
-      setExportingPngPageNum(null);
+      setExportingState(null);
+    }
+  };
+
+  const handleQuickDownloadSvg = async (pageNum: number) => {
+    if (exportingState !== null) return;
+    const target = exportablePages.find((p) => p.pageNum === pageNum);
+    if (!target) return;
+    setExportingState({ pageNum, format: 'svg' });
+    try {
+      const blob = await renderBookPageToSvgBlob(project, target, exportablePages, PRINT_DPI);
+      downloadBlobFile(blob, target.svgFilename);
+      onNotify?.(
+        `"${target.svgFilename}" (${sizeSpec.inchesLabel} · Vektör SVG) indirildi.`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Quick SVG export error:', err);
+      onNotify?.('SVG dışa aktarımı sırasında hata oluştu.', 'error');
+    } finally {
+      setExportingState(null);
     }
   };
 
   const renderPagePngButton = (pageNum: number, customLabel?: string) => {
-    const isThisLoading = exportingPngPageNum === pageNum;
+    const isThisLoading = exportingState?.pageNum === pageNum && exportingState.format === 'png';
     return (
       <button
         type="button"
         onClick={() => handleQuickDownloadPng(pageNum)}
-        disabled={exportingPngPageNum !== null}
+        disabled={exportingState !== null}
         className="no-print inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:text-slate-950 bg-slate-900 hover:bg-amber-400 border border-amber-700/60 hover:border-amber-400 rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
         title={`Sayfa ${pageNum} için ${pixelSpec.widthPx}×${pixelSpec.heightPx} px @ 300 DPI PNG indir`}
       >
@@ -282,6 +309,30 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
           {isThisLoading
             ? '300 DPI PNG Hazırlanıyor...'
             : customLabel || `Sayfa ${pageNum} · PNG (300 DPI)`}
+        </span>
+      </button>
+    );
+  };
+
+  const renderPageSvgButton = (pageNum: number, customLabel?: string) => {
+    const isThisLoading = exportingState?.pageNum === pageNum && exportingState.format === 'svg';
+    return (
+      <button
+        type="button"
+        onClick={() => handleQuickDownloadSvg(pageNum)}
+        disabled={exportingState !== null}
+        className="no-print inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 hover:text-slate-950 bg-slate-900 hover:bg-emerald-400 border border-emerald-700/60 hover:border-emerald-400 rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
+        title={`Sayfa ${pageNum} için ${sizeSpec.inchesLabel} Vektör SVG indir`}
+      >
+        {isThisLoading ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        ) : (
+          <PenTool className="w-3.5 h-3.5" />
+        )}
+        <span>
+          {isThisLoading
+            ? 'SVG Hazırlanıyor...'
+            : customLabel || `Sayfa ${pageNum} · SVG`}
         </span>
       </button>
     );
@@ -1233,10 +1284,22 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
               type="button"
               onClick={onOpenPngExport}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg shadow-sm transition-colors cursor-pointer"
-              title="Tüm sayfaları tek tek 300 DPI PNG veya ZIP olarak indir"
+              title="Tüm sayfaları tek tek, sadece sol/sağ veya ZIP olarak 300 DPI PNG indir"
             >
               <FileImage className="w-3.5 h-3.5" />
               <span>PNG (300 DPI)</span>
+            </button>
+          )}
+
+          {onOpenSvgExport && (
+            <button
+              type="button"
+              onClick={onOpenSvgExport}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-lg shadow-sm transition-colors cursor-pointer"
+              title="Tüm sayfaları tek tek, sadece sol/sağ veya ZIP olarak Vektör SVG indir"
+            >
+              <PenTool className="w-3.5 h-3.5" />
+              <span>SVG (Vektör)</span>
             </button>
           )}
 
@@ -1256,7 +1319,7 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
       <div className="flex flex-col items-center">
         {viewMode === 'spread' ? (
           activeSpread && activeSpread.left && activeSpread.right ? (
-            /* Two-Page Open Book Spread + Per-Page 300 DPI PNG Download Strip */
+            /* Two-Page Open Book Spread + Per-Page 300 DPI PNG & Vector SVG Download Strip */
             <div className="w-full max-w-[1140px] space-y-3">
               <div className="w-full grid grid-cols-1 lg:grid-cols-2 rounded-xl shadow-2xl overflow-hidden border border-slate-700/80 bg-stone-900">
                 <div
@@ -1270,17 +1333,29 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
                 </div>
               </div>
               <div className="no-print flex flex-wrap items-center justify-between gap-2 px-1">
-                {renderPagePngButton(
-                  activeSpread.left.pageNum,
-                  `Sol Sayfayı İndir (#${activeSpread.left.pageNum} · 300 DPI PNG)`
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {renderPagePngButton(
+                    activeSpread.left.pageNum,
+                    `Sol PNG (#${activeSpread.left.pageNum} · 300 DPI)`
+                  )}
+                  {renderPageSvgButton(
+                    activeSpread.left.pageNum,
+                    `Sol SVG (#${activeSpread.left.pageNum})`
+                  )}
+                </div>
                 <span className="text-[11px] font-mono text-slate-400">
                   {sizeSpec.inchesLabel} · {pixelSpec.widthPx}×{pixelSpec.heightPx} px @ 300 DPI
                 </span>
-                {renderPagePngButton(
-                  activeSpread.right.pageNum,
-                  `Sağ Sayfayı İndir (#${activeSpread.right.pageNum} · 300 DPI PNG)`
-                )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {renderPagePngButton(
+                    activeSpread.right.pageNum,
+                    `Sağ PNG (#${activeSpread.right.pageNum} · 300 DPI)`
+                  )}
+                  {renderPageSvgButton(
+                    activeSpread.right.pageNum,
+                    `Sağ SVG (#${activeSpread.right.pageNum})`
+                  )}
+                </div>
               </div>
             </div>
           ) : (
@@ -1296,11 +1371,18 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
                   ? renderSinglePageContent(activeSpread.right.page, activeSpread.right.pageNum)
                   : null}
               </div>
-              {(activeSpread?.left || activeSpread?.right) &&
-                renderPagePngButton(
-                  (activeSpread.left || activeSpread.right)!.pageNum,
-                  `Bu Sayfayı PNG (300 DPI) İndir`
-                )}
+              {(activeSpread?.left || activeSpread?.right) && (
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {renderPagePngButton(
+                    (activeSpread.left || activeSpread.right)!.pageNum,
+                    'Bu Sayfayı PNG (300 DPI) İndir'
+                  )}
+                  {renderPageSvgButton(
+                    (activeSpread.left || activeSpread.right)!.pageNum,
+                    'Bu Sayfayı SVG (Vektör) İndir'
+                  )}
+                </div>
+              )}
             </div>
           )
         ) : viewMode === 'paged' ? (
@@ -1312,7 +1394,10 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
             >
               {renderSinglePageContent(activePage, currentPage)}
             </div>
-            {renderPagePngButton(currentPage, `Sayfa ${currentPage} · PNG (300 DPI) İndir`)}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {renderPagePngButton(currentPage, `Sayfa ${currentPage} · PNG (300 DPI) İndir`)}
+              {renderPageSvgButton(currentPage, `Sayfa ${currentPage} · SVG İndir`)}
+            </div>
           </div>
         ) : (
           /* Continuous Scroll of All Pages (Spreads side-by-side when recipe-spread) */
@@ -1334,14 +1419,26 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
                           </div>
                         </div>
                         <div className="no-print w-full flex flex-wrap items-center justify-between gap-2 px-1">
-                          {renderPagePngButton(
-                            sp.left.pageNum,
-                            `Sol Sayfa (#${sp.left.pageNum}) PNG (300 DPI)`
-                          )}
-                          {renderPagePngButton(
-                            sp.right.pageNum,
-                            `Sağ Sayfa (#${sp.right.pageNum}) PNG (300 DPI)`
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {renderPagePngButton(
+                              sp.left.pageNum,
+                              `Sol (#${sp.left.pageNum}) PNG`
+                            )}
+                            {renderPageSvgButton(
+                              sp.left.pageNum,
+                              `Sol (#${sp.left.pageNum}) SVG`
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {renderPagePngButton(
+                              sp.right.pageNum,
+                              `Sağ (#${sp.right.pageNum}) PNG`
+                            )}
+                            {renderPageSvgButton(
+                              sp.right.pageNum,
+                              `Sağ (#${sp.right.pageNum}) SVG`
+                            )}
+                          </div>
                         </div>
                       </>
                     ) : (
@@ -1356,11 +1453,18 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
                             ? renderSinglePageContent(sp.right.page, sp.right.pageNum)
                             : null}
                         </div>
-                        {(sp.left || sp.right) &&
-                          renderPagePngButton(
-                            (sp.left || sp.right)!.pageNum,
-                            `Sayfa ${(sp.left || sp.right)!.pageNum} PNG (300 DPI)`
-                          )}
+                        {(sp.left || sp.right) && (
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {renderPagePngButton(
+                              (sp.left || sp.right)!.pageNum,
+                              `Sayfa ${(sp.left || sp.right)!.pageNum} PNG`
+                            )}
+                            {renderPageSvgButton(
+                              (sp.left || sp.right)!.pageNum,
+                              `Sayfa ${(sp.left || sp.right)!.pageNum} SVG`
+                            )}
+                          </div>
+                        )}
                       </>
                     )}
                   </div>
@@ -1373,7 +1477,10 @@ export const ReaderPreview: React.FC<ReaderPreviewProps> = ({
                     >
                       {renderSinglePageContent(p, idx + 1)}
                     </div>
-                    {renderPagePngButton(idx + 1, `Sayfa ${idx + 1} PNG (300 DPI)`)}
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {renderPagePngButton(idx + 1, `Sayfa ${idx + 1} PNG (300 DPI)`)}
+                      {renderPageSvgButton(idx + 1, `Sayfa ${idx + 1} SVG`)}
+                    </div>
                   </div>
                 ))}
           </div>

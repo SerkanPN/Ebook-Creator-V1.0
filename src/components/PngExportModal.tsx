@@ -1,8 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Download,
   FileImage,
+  PenTool,
   Archive,
   Search,
   Loader2,
@@ -24,11 +25,18 @@ import {
   getRenderableBookPages,
   renderBookPageToPngBlob,
 } from '../utils/pngExporter';
+import {
+  exportPagesAsSvgZip,
+  renderBookPageToSvgBlob,
+} from '../utils/svgExporter';
+
+export type ExportModalFormat = 'png' | 'svg';
 
 interface PngExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   project: EbookProject;
+  initialFormat?: ExportModalFormat;
   onChangePageSize?: (size: PageSize) => void;
   onNotify?: (text: string, type: 'success' | 'error') => void;
 }
@@ -37,13 +45,15 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
   isOpen,
   onClose,
   project,
+  initialFormat = 'png',
   onChangePageSize,
   onNotify,
 }) => {
+  const [format, setFormat] = useState<ExportModalFormat>(initialFormat);
   const [filterKind, setFilterKind] = useState<'all' | 'recipe-right' | 'recipe-left'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSingleIndex, setActiveSingleIndex] = useState<number | null>(null);
-  const [downloadedIndices, setDownloadedIndices] = useState<Record<number, boolean>>({});
+  const [downloadedKeys, setDownloadedKeys] = useState<Record<string, boolean>>({});
   const [batchState, setBatchState] = useState<{
     mode: 'zip' | 'sequential';
     done: number;
@@ -52,6 +62,12 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
   } | null>(null);
 
   const cancelFlagRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setFormat(initialFormat);
+    }
+  }, [isOpen, initialFormat]);
 
   const sizeSpec = getPageSizeSpec(project.layout.pageSize);
   const { widthPx, heightPx } = getPixelDimensionsForDpi(sizeSpec, PRINT_DPI);
@@ -67,6 +83,7 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
       return (
         p.label.toLowerCase().includes(q) ||
         p.filename.toLowerCase().includes(q) ||
+        p.svgFilename.toLowerCase().includes(q) ||
         String(p.pageNum) === q
       );
     });
@@ -75,21 +92,30 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
   if (!isOpen) return null;
 
   const isBusy = batchState !== null || activeSingleIndex !== null;
+  const isSvg = format === 'svg';
+  const formatUpper = isSvg ? 'SVG' : 'PNG';
+  const getTargetFilename = (page: ExportableBookPage) =>
+    isSvg ? page.svgFilename : page.filename;
 
   const handleDownloadSinglePage = async (page: ExportableBookPage) => {
     if (isBusy) return;
     setActiveSingleIndex(page.index);
+    const targetName = getTargetFilename(page);
     try {
-      const blob = await renderBookPageToPngBlob(project, page, allPages, PRINT_DPI);
-      downloadBlobFile(blob, page.filename);
-      setDownloadedIndices((prev) => ({ ...prev, [page.index]: true }));
+      const blob = isSvg
+        ? await renderBookPageToSvgBlob(project, page, allPages, PRINT_DPI)
+        : await renderBookPageToPngBlob(project, page, allPages, PRINT_DPI);
+      downloadBlobFile(blob, targetName);
+      setDownloadedKeys((prev) => ({ ...prev, [`${format}:${page.index}`]: true }));
       onNotify?.(
-        `"${page.filename}" (${widthPx}×${heightPx} px · ${PRINT_DPI} DPI) indirildi.`,
+        isSvg
+          ? `"${targetName}" (${sizeSpec.inchesLabel} · Vektör SVG) indirildi.`
+          : `"${targetName}" (${widthPx}×${heightPx} px · ${PRINT_DPI} DPI) indirildi.`,
         'success'
       );
     } catch (err) {
-      console.error('PNG single page export error:', err);
-      onNotify?.('Sayfa PNG olarak dışa aktarılırken hata oluştu.', 'error');
+      console.error(`${formatUpper} single page export error:`, err);
+      onNotify?.(`Sayfa ${formatUpper} olarak dışa aktarılırken hata oluştu.`, 'error');
     } finally {
       setActiveSingleIndex(null);
     }
@@ -102,34 +128,52 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
       mode: 'zip',
       done: 0,
       total: filteredPages.length,
-      currentLabel: filteredPages[0].filename,
+      currentLabel: getTargetFilename(filteredPages[0]),
     });
     try {
-      const result = await exportPagesAsZip(
-        project,
-        filteredPages,
-        allPages,
-        PRINT_DPI,
-        (done, total, cur) => {
-          setBatchState({
-            mode: 'zip',
-            done,
-            total,
-            currentLabel: cur?.filename || '',
-          });
-        },
-        () => cancelFlagRef.current
-      );
+      const result = isSvg
+        ? await exportPagesAsSvgZip(
+            project,
+            filteredPages,
+            allPages,
+            PRINT_DPI,
+            (done, total, cur) => {
+              setBatchState({
+                mode: 'zip',
+                done,
+                total,
+                currentLabel: cur?.svgFilename || '',
+              });
+            },
+            () => cancelFlagRef.current
+          )
+        : await exportPagesAsZip(
+            project,
+            filteredPages,
+            allPages,
+            PRINT_DPI,
+            (done, total, cur) => {
+              setBatchState({
+                mode: 'zip',
+                done,
+                total,
+                currentLabel: cur?.filename || '',
+              });
+            },
+            () => cancelFlagRef.current
+          );
       if (result.cancelled) {
-        onNotify?.('Toplu PNG (ZIP) dışa aktarımı iptal edildi.', 'error');
+        onNotify?.(`Toplu ${formatUpper} (ZIP) dışa aktarımı iptal edildi.`, 'error');
       } else {
         onNotify?.(
-          `${result.count} sayfa (${widthPx}×${heightPx} px · 300 DPI) ZIP olarak indirildi.`,
+          isSvg
+            ? `${result.count} vektör SVG sayfa (${sizeSpec.inchesLabel}) ZIP olarak indirildi.`
+            : `${result.count} sayfa (${widthPx}×${heightPx} px · 300 DPI) ZIP olarak indirildi.`,
           'success'
         );
       }
     } catch (err) {
-      console.error('PNG ZIP export error:', err);
+      console.error(`${formatUpper} ZIP export error:`, err);
       onNotify?.('ZIP paketi oluşturulurken hata oluştu.', 'error');
     } finally {
       setBatchState(null);
@@ -145,30 +189,35 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
       for (let i = 0; i < filteredPages.length; i++) {
         if (cancelFlagRef.current) break;
         const page = filteredPages[i];
+        const targetName = getTargetFilename(page);
         setBatchState({
           mode: 'sequential',
           done: i,
           total: filteredPages.length,
-          currentLabel: page.filename,
+          currentLabel: targetName,
         });
-        const blob = await renderBookPageToPngBlob(project, page, allPages, PRINT_DPI);
-        downloadBlobFile(blob, page.filename);
-        setDownloadedIndices((prev) => ({ ...prev, [page.index]: true }));
+        const blob = isSvg
+          ? await renderBookPageToSvgBlob(project, page, allPages, PRINT_DPI)
+          : await renderBookPageToPngBlob(project, page, allPages, PRINT_DPI);
+        downloadBlobFile(blob, targetName);
+        setDownloadedKeys((prev) => ({ ...prev, [`${format}:${page.index}`]: true }));
         exportedCount++;
-        await new Promise((r) => setTimeout(r, 140));
+        await new Promise((r) => setTimeout(r, isSvg ? 90 : 140));
       }
 
       if (cancelFlagRef.current) {
         onNotify?.(`Tek tek indirme iptal edildi (${exportedCount} sayfa indirildi).`, 'error');
       } else {
         onNotify?.(
-          `${exportedCount} sayfa tek tek 300 DPI PNG olarak indirildi.`,
+          isSvg
+            ? `${exportedCount} sayfa tek tek Vektör SVG olarak indirildi.`
+            : `${exportedCount} sayfa tek tek 300 DPI PNG olarak indirildi.`,
           'success'
         );
       }
     } catch (err) {
-      console.error('Sequential PNG export error:', err);
-      onNotify?.('Tek tek PNG indirilirken hata oluştu.', 'error');
+      console.error(`Sequential ${formatUpper} export error:`, err);
+      onNotify?.(`Tek tek ${formatUpper} indirilirken hata oluştu.`, 'error');
     } finally {
       setBatchState(null);
     }
@@ -183,34 +232,80 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="300 DPI PNG Sayfa İndirme Merkezi"
+      aria-label="300 DPI PNG ve Vektör SVG Sayfa İndirme Merkezi"
     >
       <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden text-slate-100">
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-4 bg-slate-950/60">
+        <div className="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-4 bg-slate-950/60">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-300">
-              <FileImage className="w-5 h-5" />
+            <div
+              className={`w-9 h-9 rounded-lg border flex items-center justify-center ${
+                isSvg
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+              }`}
+            >
+              {isSvg ? <PenTool className="w-5 h-5" /> : <FileImage className="w-5 h-5" />}
             </div>
             <div>
               <h2 className="text-sm sm:text-base font-bold text-white">
-                300 DPI Poster &amp; Sayfa PNG İndirme Merkezi
+                {isSvg
+                  ? 'Vektör SVG Poster & Sayfa İndirme Merkezi'
+                  : '300 DPI Poster & Sayfa PNG İndirme Merkezi'}
               </h2>
               <p className="text-xs text-slate-400">
-                Her sayfayı tek tek veya toplu olarak gerçek 300 DPI baskı çözünürlüğünde PNG indirin.
+                {isSvg
+                  ? 'Her sayfayı tek tek, yalnızca sol/sağ veya toplu olarak ölçeklenebilir vektör SVG indirin.'
+                  : 'Her sayfayı tek tek, yalnızca sol/sağ veya toplu olarak gerçek 300 DPI baskı çözünürlüğünde PNG indirin.'}
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={batchState !== null}
-            className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
-            aria-label="Kapat"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-3">
+            {/* Format Toggle */}
+            <div
+              className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-xs"
+              role="group"
+              aria-label="Çıktı Formatı"
+            >
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setFormat('png')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  !isSvg
+                    ? 'bg-amber-400 text-slate-950 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <FileImage className="w-3.5 h-3.5" />
+                <span>PNG (300 DPI)</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setFormat('svg')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  isSvg
+                    ? 'bg-emerald-400 text-slate-950 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span>SVG (Vektör)</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={batchState !== null}
+              className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 disabled:opacity-40"
+              aria-label="Kapat"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Active Poster Size & Pixel Spec Bar */}
@@ -260,10 +355,14 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
             <span>{sizeSpec.inchesLabel}</span>
             <span className="text-slate-600">|</span>
             <span>
-              {widthPx.toLocaleString('en-US')} × {heightPx.toLocaleString('en-US')} px
+              {isSvg ? 'viewBox ' : ''}
+              {widthPx.toLocaleString('en-US')} × {heightPx.toLocaleString('en-US')}
+              {isSvg ? '' : ' px'}
             </span>
             <span className="text-slate-600">|</span>
-            <span className="text-amber-300 font-semibold">{PRINT_DPI} DPI</span>
+            <span className={isSvg ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'}>
+              {isSvg ? 'Vektör SVG' : `${PRINT_DPI} DPI`}
+            </span>
           </div>
         </div>
 
@@ -337,7 +436,7 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
                   onClick={handleDownloadSequential}
                   disabled={isBusy || filteredPages.length === 0}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
-                  title="Listedeki tüm sayfaları ayrı PNG dosyaları olarak sırayla indirir"
+                  title={`Listedeki tüm sayfaları ayrı ${formatUpper} dosyaları olarak sırayla indirir`}
                 >
                   <Download className="w-3.5 h-3.5 text-sky-400" />
                   <span>Tek Tek Hepsini İndir ({filteredPages.length})</span>
@@ -347,11 +446,21 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
                   type="button"
                   onClick={handleDownloadZip}
                   disabled={isBusy || filteredPages.length === 0}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg shadow-sm transition-colors disabled:opacity-40 cursor-pointer"
-                  title="Listedeki her sayfayı ayrı 300 DPI PNG dosyası halinde tek ZIP paketinde indirir"
+                  className={`flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-950 rounded-lg shadow-sm transition-colors disabled:opacity-40 cursor-pointer ${
+                    isSvg
+                      ? 'bg-emerald-400 hover:bg-emerald-300'
+                      : 'bg-amber-400 hover:bg-amber-300'
+                  }`}
+                  title={
+                    isSvg
+                      ? 'Listedeki her sayfayı ayrı vektör SVG dosyası halinde tek ZIP paketinde indirir'
+                      : 'Listedeki her sayfayı ayrı 300 DPI PNG dosyası halinde tek ZIP paketinde indirir'
+                  }
                 >
                   <Archive className="w-3.5 h-3.5" />
-                  <span>ZIP Olarak İndir ({filteredPages.length} PNG)</span>
+                  <span>
+                    ZIP Olarak İndir ({filteredPages.length} {formatUpper})
+                  </span>
                 </button>
               </>
             )}
@@ -364,14 +473,16 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
             <div className="flex items-center gap-2.5 min-w-0">
               <Loader2 className="w-4 h-4 text-amber-300 animate-spin shrink-0" />
               <span className="text-xs text-slate-200 truncate">
-                {batchState.mode === 'zip' ? 'ZIP Oluşturuluyor' : 'PNG İndiriliyor'}:{' '}
+                {batchState.mode === 'zip' ? 'ZIP Oluşturuluyor' : `${formatUpper} İndiriliyor`}:{' '}
                 <strong className="text-white">{batchState.currentLabel}</strong>
               </span>
             </div>
             <div className="flex items-center gap-3 shrink-0">
               <div className="w-36 h-1.5 bg-slate-800 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-amber-400 transition-all duration-150"
+                  className={`h-full transition-all duration-150 ${
+                    isSvg ? 'bg-emerald-400' : 'bg-amber-400'
+                  }`}
                   style={{
                     width: `${Math.round((batchState.done / Math.max(1, batchState.total)) * 100)}%`,
                   }}
@@ -388,7 +499,8 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
         <div className="flex-1 overflow-y-auto divide-y divide-slate-800/80 px-5 py-2">
           {filteredPages.map((page) => {
             const isRenderingThis = activeSingleIndex === page.index;
-            const isDone = !!downloadedIndices[page.index];
+            const isDone = !!downloadedKeys[`${format}:${page.index}`];
+            const targetName = getTargetFilename(page);
             return (
               <div
                 key={page.index}
@@ -416,7 +528,10 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-slate-100 truncate">{page.label}</div>
                     <div className="text-[11px] font-mono text-slate-500 truncate">
-                      {page.filename} · {widthPx}×{heightPx} px
+                      {targetName} ·{' '}
+                      {isSvg
+                        ? `${sizeSpec.inchesLabel} Vektör SVG`
+                        : `${widthPx}×${heightPx} px`}
                     </div>
                   </div>
                 </div>
@@ -428,6 +543,8 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
                   className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors shrink-0 cursor-pointer disabled:opacity-40 ${
                     isDone
                       ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-300 hover:bg-emerald-900/60'
+                      : isSvg
+                      ? 'bg-slate-800 hover:bg-emerald-600 border-slate-700 hover:border-emerald-500 text-slate-100'
                       : 'bg-slate-800 hover:bg-indigo-600 border-slate-700 hover:border-indigo-500 text-slate-100'
                   }`}
                 >
@@ -439,12 +556,14 @@ export const PngExportModal: React.FC<PngExportModalProps> = ({
                   ) : isDone ? (
                     <>
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Tekrar İndir (PNG)</span>
+                      <span>Tekrar İndir ({formatUpper})</span>
                     </>
                   ) : (
                     <>
                       <Download className="w-3.5 h-3.5" />
-                      <span>PNG İndir (300 DPI)</span>
+                      <span>
+                        {isSvg ? 'SVG İndir (Vektör)' : 'PNG İndir (300 DPI)'}
+                      </span>
                     </>
                   )}
                 </button>

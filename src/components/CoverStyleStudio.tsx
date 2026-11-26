@@ -205,7 +205,7 @@ export const CoverStyleStudio: React.FC<CoverStyleStudioProps> = ({
                     {project.author || 'Yazar Adı'}
                   </div>
                   <div className="text-[10px] opacity-70 mt-0.5">
-                    {project.edition || '1. Baskı'} · E-Kitap Stüdyosu
+                    {project.edition || '1. Baskı'} · PodsyPro Recipe Wizard
                   </div>
                 </div>
               </div>

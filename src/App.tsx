@@ -13,7 +13,7 @@ import { AiWizardModal } from './components/AiWizardModal';
 import { FileImportModal } from './components/FileImportModal';
 import { ImageManagerModal } from './components/ImageManagerModal';
 import { PresetSelectorModal } from './components/PresetSelectorModal';
-import { PngExportModal } from './components/PngExportModal';
+import { PngExportModal, ExportModalFormat } from './components/PngExportModal';
 import { SAMPLE_EBOOKS } from './utils/sampleEbooks';
 import { RECIPE_BOOK_PRESET } from './utils/presets';
 import { EbookProject, EbookImage, EbookChapter, PageSize } from './types/ebook';
@@ -55,7 +55,7 @@ export default function App() {
   const [isFileImportOpen, setIsFileImportOpen] = useState(false);
   const [isImageManagerOpen, setIsImageManagerOpen] = useState(false);
   const [isPresetModalOpen, setIsPresetModalOpen] = useState(false);
-  const [isPngExportOpen, setIsPngExportOpen] = useState(false);
+  const [exportModalFormat, setExportModalFormat] = useState<ExportModalFormat | null>(null);
 
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
@@ -353,7 +353,8 @@ Key points that orient your reader:
             onPrintPreview={handlePrintPreview}
             onOpenImageManager={() => setIsImageManagerOpen(true)}
             onOpenPresetModal={() => setIsPresetModalOpen(true)}
-            onOpenPngExport={() => setIsPngExportOpen(true)}
+            onOpenPngExport={() => setExportModalFormat('png')}
+            onOpenSvgExport={() => setExportModalFormat('svg')}
             onChangePageSize={(pageSize: PageSize) =>
               handleUpdateProject({
                 ...currentProject,
@@ -394,8 +395,9 @@ Key points that orient your reader:
       />
 
       <PngExportModal
-        isOpen={isPngExportOpen}
-        onClose={() => setIsPngExportOpen(false)}
+        isOpen={exportModalFormat !== null}
+        initialFormat={exportModalFormat || 'png'}
+        onClose={() => setExportModalFormat(null)}
         project={currentProject}
         onChangePageSize={(pageSize: PageSize) =>
           handleUpdateProject({

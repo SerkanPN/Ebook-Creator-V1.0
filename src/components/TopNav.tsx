@@ -47,7 +47,7 @@ export const TopNav: React.FC<TopNavProps> = ({
             <BookOpen className="w-5 h-5" />
           </div>
           <span className="text-lg font-bold tracking-tight text-white whitespace-nowrap">
-            E-Kitap Stüdyosu
+            PodsyPro Recipe Wizard
           </span>
         </div>
 
