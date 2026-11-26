@@ -304,9 +304,14 @@ function loadCanvasImage(url: string): Promise<HTMLImageElement | null> {
 
   const promise = new Promise<HTMLImageElement | null>((resolve) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    if (!url.startsWith('data:') && !url.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    img.onerror = () => {
+      imageCache.delete(url);
+      resolve(null);
+    };
     img.src = url;
   });
   imageCache.set(url, promise);
@@ -578,25 +583,196 @@ function drawDiamondGlyph(
   ctx.restore();
 }
 
+// Safe single-canvas ceiling across desktop/mobile Chrome, Safari, and Firefox GPUs.
+// Anything larger renders via reusable 4096px-bounded strip tiles + streaming deflate PNG encoding.
+const MAX_SINGLE_CANVAS_DIM = 4096;
+const MAX_SINGLE_CANVAS_PIXELS = 16_000_000;
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array<ArrayBuffer> {
+  const chunk = new Uint8Array(new ArrayBuffer(12 + data.byteLength));
+  writeUint32BE(chunk, 0, data.byteLength);
+  chunk[4] = type.charCodeAt(0) & 0xff;
+  chunk[5] = type.charCodeAt(1) & 0xff;
+  chunk[6] = type.charCodeAt(2) & 0xff;
+  chunk[7] = type.charCodeAt(3) & 0xff;
+  if (data.byteLength > 0) {
+    chunk.set(data, 8);
+  }
+  const crc = computeCrc32(chunk.subarray(4, 8 + data.byteLength));
+  writeUint32BE(chunk, 8 + data.byteLength, crc);
+  return chunk;
+}
+
+function updateAdler32(adler: number, bytes: Uint8Array): number {
+  const MOD_ADLER = 65521;
+  let s1 = adler & 0xffff;
+  let s2 = (adler >>> 16) & 0xffff;
+  for (let i = 0; i < bytes.length; i++) {
+    s1 += bytes[i];
+    if (s1 >= MOD_ADLER) s1 -= MOD_ADLER;
+    s2 += s1;
+    if (s2 >= MOD_ADLER) s2 -= MOD_ADLER;
+  }
+  return ((s2 << 16) | s1) >>> 0;
+}
+
 /**
- * Renders any single page of the book directly onto a native-resolution Canvas
- * at the exact physical print pixel dimensions (e.g. 12000 × 18000 px for 40"×60" @ 300 DPI)
- * and embeds valid PNG `pHYs` 300 DPI physical print metadata.
+ * Encodes a large RGBA image supplied band-by-band into a standard 32-bit RGBA PNG Blob
+ * with embedded `pHYs` physical DPI metadata, keeping peak RAM tiny even at 12000×18000 px.
  */
-export async function renderBookPageToPngBlob(
+export async function encodeRgbaBandsToPngBlob(
+  widthPx: number,
+  heightPx: number,
+  dpi: number,
+  bandHeight: number,
+  fillBandScanlines: (bandY: number, actualBandH: number, scanlines: Uint8Array) => Promise<void> | void
+): Promise<Blob> {
+  const parts: BlobPart[] = [];
+
+  // 1. PNG Signature
+  parts.push(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]));
+
+  // 2. IHDR (8-bit RGBA, non-interlaced)
+  const ihdr = new Uint8Array(13);
+  writeUint32BE(ihdr, 0, widthPx);
+  writeUint32BE(ihdr, 4, heightPx);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  ihdr[10] = 0; // compression method
+  ihdr[11] = 0; // filter method
+  ihdr[12] = 0; // interlace method
+  parts.push(makePngChunk('IHDR', ihdr));
+
+  // 3. pHYs (physical print density)
+  const pixelsPerMeter = Math.round(dpi / 0.0254);
+  const phys = new Uint8Array(9);
+  writeUint32BE(phys, 0, pixelsPerMeter);
+  writeUint32BE(phys, 4, pixelsPerMeter);
+  phys[8] = 1; // unit = meters
+  parts.push(makePngChunk('pHYs', phys));
+
+  const stride = 1 + widthPx * 4;
+  const maxBandBytes = bandHeight * stride;
+  const scanlineBuf = new Uint8Array(maxBandBytes);
+
+  const IDAT_TARGET_SIZE = 256 * 1024;
+  let pendingParts: Uint8Array[] = [];
+  let pendingBytes = 0;
+
+  const flushIdat = () => {
+    if (pendingBytes === 0) return;
+    if (pendingParts.length === 1) {
+      parts.push(makePngChunk('IDAT', pendingParts[0]));
+    } else {
+      const merged = new Uint8Array(new ArrayBuffer(pendingBytes));
+      let off = 0;
+      for (const p of pendingParts) {
+        merged.set(p, off);
+        off += p.byteLength;
+      }
+      parts.push(makePngChunk('IDAT', merged));
+    }
+    pendingParts = [];
+    pendingBytes = 0;
+  };
+
+  if (typeof CompressionStream !== 'undefined') {
+    const cs = new CompressionStream('deflate');
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+
+    const readLoop = (async () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          pendingParts.push(value);
+          pendingBytes += value.byteLength;
+          if (pendingBytes >= IDAT_TARGET_SIZE) {
+            flushIdat();
+          }
+        }
+      }
+      flushIdat();
+    })();
+
+    try {
+      for (let bandY = 0; bandY < heightPx; bandY += bandHeight) {
+        const actualBandH = Math.min(bandHeight, heightPx - bandY);
+        const bandLen = actualBandH * stride;
+        const view = scanlineBuf.subarray(0, bandLen);
+        await fillBandScanlines(bandY, actualBandH, view);
+        await writer.write(view.slice());
+      }
+      await writer.close();
+      await readLoop;
+    } catch (err) {
+      await writer.abort(err).catch(() => {});
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+  } else {
+    // Stored DEFLATE (RFC 1950 zlib wrapper + uncompressed DEFLATE blocks) fallback
+    const zlibHeader = new Uint8Array([0x78, 0x01]);
+    pendingParts.push(zlibHeader);
+    pendingBytes += zlibHeader.byteLength;
+
+    let adler = 1;
+    const MAX_BLOCK = 65535;
+    for (let bandY = 0; bandY < heightPx; bandY += bandHeight) {
+      const actualBandH = Math.min(bandHeight, heightPx - bandY);
+      const bandLen = actualBandH * stride;
+      const view = scanlineBuf.subarray(0, bandLen);
+      await fillBandScanlines(bandY, actualBandH, view);
+      adler = updateAdler32(adler, view);
+
+      const isLastBand = bandY + actualBandH >= heightPx;
+      for (let off = 0; off < view.byteLength; off += MAX_BLOCK) {
+        const sliceLen = Math.min(MAX_BLOCK, view.byteLength - off);
+        const isFinalBlock = isLastBand && off + sliceLen >= view.byteLength;
+        const block = new Uint8Array(5 + sliceLen);
+        block[0] = isFinalBlock ? 0x01 : 0x00;
+        block[1] = sliceLen & 0xff;
+        block[2] = (sliceLen >>> 8) & 0xff;
+        const nlen = (~sliceLen) & 0xffff;
+        block[3] = nlen & 0xff;
+        block[4] = (nlen >>> 8) & 0xff;
+        block.set(view.subarray(off, off + sliceLen), 5);
+
+        pendingParts.push(block);
+        pendingBytes += block.byteLength;
+        if (pendingBytes >= IDAT_TARGET_SIZE) {
+          flushIdat();
+        }
+      }
+    }
+
+    const trailer = new Uint8Array(4);
+    writeUint32BE(trailer, 0, adler);
+    pendingParts.push(trailer);
+    pendingBytes += trailer.byteLength;
+    flushIdat();
+  }
+
+  // 4. IEND
+  parts.push(makePngChunk('IEND', new Uint8Array(0)));
+  return new Blob(parts, { type: 'image/png' });
+}
+
+/**
+ * Preloads all images and computes synchronous page drawing closure so both
+ * fast single-canvas export and multi-tile strip export render identically.
+ */
+async function prepareBookPagePainter(
   project: EbookProject,
   page: ExportableBookPage,
   allPages: ExportableBookPage[],
-  dpi: number = PRINT_DPI
-): Promise<Blob> {
+  widthPx: number,
+  heightPx: number,
+  dpi: number,
+  measureCtx: CanvasRenderingContext2D
+): Promise<(ctx: CanvasRenderingContext2D) => void> {
   const sizeSpec = getPageSizeSpec(project.layout.pageSize);
-  const { widthPx, heightPx } = getPixelDimensionsForDpi(sizeSpec, dpi);
-
-  await ensureFontsLoaded(project);
-
-  // Reference unit: matches 10cqw/1000 on portrait ratios >= 10/7 height/width,
-  // and gently compresses font/metric sizing on wider/square poster ratios (4:5, 11:14, 1:1)
-  // so no text overflows vertically.
   const u = Math.min(widthPx, heightPx * 0.7) / 1000;
   const headingFamily = resolveHeadingFontFamily(project.layout.headingFont);
   const bodyFamily = resolveBodyFontFamily(project.layout.bodyFont);
@@ -624,17 +800,6 @@ export async function renderBookPageToPngBlob(
       : 'Geleneksel mutfak mirasından özenle seçilmiş imza tarif.',
   };
 
-  const canvas = document.createElement('canvas');
-  canvas.width = widthPx;
-  canvas.height = heightPx;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('Could not initialize 2D canvas context for PNG export.');
-  }
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-
   const getChapterStartPageNum = (chIdx: number): number => {
     const found = allPages.find(
       (p) => (p.kind === 'chapter' || p.kind === 'recipe-left') && p.chapterIndex === chIdx
@@ -642,8 +807,8 @@ export async function renderBookPageToPngBlob(
     return found ? found.pageNum : 1;
   };
 
-  try {
-    if (page.kind === 'cover') {
+  if (page.kind === 'cover') {
+    return (ctx: CanvasRenderingContext2D) => {
       ctx.fillStyle = project.cover.primaryColor || '#1a0f0a';
       ctx.fillRect(0, 0, widthPx, heightPx);
 
@@ -743,21 +908,25 @@ export async function renderBookPageToPngBlob(
         footerTopY + u * 72
       );
       ctx.restore();
-    } else if (page.kind === 'toc') {
-      const sliceIdx = page.tocSliceIndex ?? 0;
-      const startIdx = sliceIdx * TOC_ENTRIES_PER_PAGE;
-      const slice = project.chapters.slice(startIdx, startIdx + TOC_ENTRIES_PER_PAGE);
+    };
+  }
+  if (page.kind === 'toc') {
+    const sliceIdx = page.tocSliceIndex ?? 0;
+    const startIdx = sliceIdx * TOC_ENTRIES_PER_PAGE;
+    const slice = project.chapters.slice(startIdx, startIdx + TOC_ENTRIES_PER_PAGE);
 
-      if (isRecipeSpread) {
-        const parchmentBg = images.find(
-          (img) =>
-            img.placement === 'background' &&
-            (img.targetPages === 'all-right' || img.targetPages === 'all-pages')
-        );
+    if (isRecipeSpread) {
+      const parchmentBg = images.find(
+        (img) =>
+          img.placement === 'background' &&
+          (img.targetPages === 'all-right' || img.targetPages === 'all-pages')
+      );
+      const bgImg = await loadCanvasImage(parchmentBg?.url || IMPERIAL_RIGHT_PAGE_BG);
+
+      return (ctx: CanvasRenderingContext2D) => {
         ctx.fillStyle = '#f5e7cf';
         ctx.fillRect(0, 0, widthPx, heightPx);
 
-        const bgImg = await loadCanvasImage(parchmentBg?.url || IMPERIAL_RIGHT_PAGE_BG);
         if (bgImg) {
           ctx.save();
           ctx.globalAlpha = parchmentBg?.opacity ?? 1;
@@ -900,23 +1069,29 @@ export async function renderBookPageToPngBlob(
           safeRight,
           footY
         );
-      } else {
-        // Standard white TOC
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, widthPx, heightPx);
+      };
+    }
 
-        const bgImages = getBackgroundImagesForPage(images, page.pageNum);
-        for (const bg of bgImages) {
-          const bgEl = await loadCanvasImage(bg.url);
-          if (bgEl) {
-            ctx.save();
-            ctx.globalAlpha = bg.opacity;
-            const bw = widthPx * (bg.scale / 100);
-            const bh = heightPx * (bg.scale / 100);
-            ctx.drawImage(bgEl, (widthPx - bw) / 2, (heightPx - bh) / 2, bw, bh);
-            ctx.restore();
-          }
+    // Standard white TOC
+    const bgImages = getBackgroundImagesForPage(images, page.pageNum);
+    const loadedBgEntries = await Promise.all(
+      bgImages.map(async (bg) => ({ bg, bgEl: await loadCanvasImage(bg.url) }))
+    );
+
+    return (ctx: CanvasRenderingContext2D) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, widthPx, heightPx);
+
+      for (const { bg, bgEl } of loadedBgEntries) {
+        if (bgEl) {
+          ctx.save();
+          ctx.globalAlpha = bg.opacity;
+          const bw = widthPx * (bg.scale / 100);
+          const bh = heightPx * (bg.scale / 100);
+          ctx.drawImage(bgEl, (widthPx - bw) / 2, (heightPx - bh) / 2, bw, bh);
+          ctx.restore();
         }
+      }
 
         const marginX = widthPx * 0.09;
         const innerW = widthPx - marginX * 2;
@@ -948,45 +1123,46 @@ export async function renderBookPageToPngBlob(
           ctx.fillText(String(getChapterStartPageNum(idx)), marginX + innerW, y);
         });
 
-        if (project.layout.includePageNumbers) {
-          ctx.textAlign = 'center';
-          ctx.fillStyle = '#94a3b8';
-          ctx.font = `400 ${u * 16}px ${bodyFamily}`;
-          ctx.fillText(`${labels.page} ${page.pageNum}`, widthPx * 0.5, heightPx * 0.92);
-        }
+      if (project.layout.includePageNumbers) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `400 ${u * 16}px ${bodyFamily}`;
+        ctx.fillText(`${labels.page} ${page.pageNum}`, widthPx * 0.5, heightPx * 0.92);
       }
-    } else if (page.kind === 'recipe-left') {
-      const ch = project.chapters[page.chapterIndex ?? 0];
-      if (!ch) throw new Error('Recipe chapter not found');
+    };
+  }
 
+  if (page.kind === 'recipe-left') {
+    const ch = project.chapters[page.chapterIndex ?? 0];
+    if (!ch) throw new Error('Recipe chapter not found');
+
+    const dishImage = images.find(
+      (img) =>
+        (img.id === ch.assignedImageId || img.chapterId === ch.id) &&
+        img.placement !== 'background'
+    );
+    const dishImgEl = dishImage ? await loadCanvasImage(dishImage.url) : null;
+
+    return (ctx: CanvasRenderingContext2D) => {
       // Base warm dark stone background
       ctx.fillStyle = '#1c1917';
       ctx.fillRect(0, 0, widthPx, heightPx);
 
-      const dishImage = images.find(
-        (img) =>
-          (img.id === ch.assignedImageId || img.chapterId === ch.id) &&
-          img.placement !== 'background'
-      );
-
-      if (dishImage) {
-        const imgEl = await loadCanvasImage(dishImage.url);
-        if (imgEl) {
-          ctx.save();
-          ctx.globalAlpha = dishImage.opacity ?? 1;
-          drawImageCover(
-            ctx,
-            imgEl,
-            0,
-            0,
-            widthPx,
-            heightPx,
-            dishImage.posX,
-            dishImage.posY,
-            dishImage.scale
-          );
-          ctx.restore();
-        }
+      if (dishImage && dishImgEl) {
+        ctx.save();
+        ctx.globalAlpha = dishImage.opacity ?? 1;
+        drawImageCover(
+          ctx,
+          dishImgEl,
+          0,
+          0,
+          widthPx,
+          heightPx,
+          dishImage.posX,
+          dishImage.posY,
+          dishImage.scale
+        );
+        ctx.restore();
       } else {
         const grad = ctx.createLinearGradient(0, 0, widthPx, heightPx);
         grad.addColorStop(0, project.cover.primaryColor || '#1a0f0a');
@@ -1087,7 +1263,11 @@ export async function renderBookPageToPngBlob(
         const rh = blockBottomY - blockTopY;
         const radius = u * 18;
         ctx.beginPath();
-        ctx.roundRect(rx, ry, rw, rh, radius);
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(rx, ry, rw, rh, radius);
+        } else {
+          ctx.rect(rx, ry, rw, rh);
+        }
         ctx.fill();
         ctx.stroke();
         ctx.restore();
@@ -1179,18 +1359,187 @@ export async function renderBookPageToPngBlob(
         ctx.textAlign = 'right';
         ctx.fillText(`${labels.page} ${page.pageNum}`, widthPx - contentX, footLineY + u * 10);
       }
-    } else if (page.kind === 'recipe-right') {
-      const ch = project.chapters[page.chapterIndex ?? 0];
-      if (!ch) throw new Error('Recipe chapter not found');
+    };
+  }
 
-      const bgImages = getBackgroundImagesForPage(images, page.pageNum, ch.id, 'right');
-      const primaryRightBg = bgImages[bgImages.length - 1];
+  if (page.kind === 'recipe-right') {
+    const ch = project.chapters[page.chapterIndex ?? 0];
+    if (!ch) throw new Error('Recipe chapter not found');
 
+    const bgImages = getBackgroundImagesForPage(images, page.pageNum, ch.id, 'right');
+    const primaryRightBg = bgImages[bgImages.length - 1];
+    const frameImg = await loadCanvasImage(primaryRightBg?.url || IMPERIAL_RIGHT_PAGE_BG);
+
+    // Precompute all wrapped lines and adaptive column metrics once on measureCtx
+    // so tiled exports do zero redundant text measurement across tiles.
+    const safeLeft = widthPx * 0.09;
+    const safeRight = widthPx * 0.91;
+    const safeW = safeRight - safeLeft;
+    const safeTop = heightPx * 0.188;
+    const safeBottom = heightPx * 0.91;
+
+    const meta = ch.recipeMeta;
+    const ingredients = meta?.ingredients || [];
+    const storyText = meta?.story || ch.subtitle || '';
+
+    const rawBlocks = parseMarkdownBlocks(ch.content || '');
+    const contentBlocks = rawBlocks.filter((block, idx) => {
+      if (
+        idx === 0 &&
+        (block.type === 'h1' || block.type === 'h2') &&
+        /preparation|hazırlanışı|yapılışı|reçete/i.test(block.content)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const ingLinesEst = ingredients.reduce(
+      (sum, item) => sum + Math.max(1, Math.ceil(item.length / 29)),
+      0
+    );
+    const allStepsCountEstimate: string[] = [];
+    contentBlocks.forEach((b) => {
+      if (b.type === 'paragraph') {
+        allStepsCountEstimate.push(...splitNumberedSteps(b.content));
+      } else if (b.type !== 'divider') {
+        allStepsCountEstimate.push(b.content);
+      }
+    });
+    const prepLinesEst =
+      allStepsCountEstimate.reduce((sum, st) => sum + Math.max(1.2, Math.ceil(st.length / 32)), 0) +
+      Math.max(0, allStepsCountEstimate.length - 1) * 0.4;
+    const maxLoad = Math.max(ingLinesEst + ingredients.length * 0.35, prepLinesEst);
+    const isDense = maxLoad > 33 || (ch.content || '').length > 960;
+
+    const { primary: primaryDishTitle, paren: englishParenTitle } = splitDishTitle(ch.title);
+    const primaryLen = primaryDishTitle.length;
+    const dishFontPx =
+      primaryLen > 28
+        ? u * (isDense ? 27.5 : 29.5)
+        : primaryLen > 20
+        ? u * (isDense ? 30.5 : 32.8)
+        : u * (isDense ? 33.5 : 36.5);
+
+    measureCtx.font = `700 ${dishFontPx}px ${headingFamily}`;
+    const primaryLines = wrapPlainLines(measureCtx, primaryDishTitle, safeW * 0.95);
+
+    const parenFontPx = u * (isDense ? 20 : 21.8);
+    let pLines: string[] = [];
+    if (englishParenTitle) {
+      measureCtx.font = `italic 600 ${parenFontPx}px ${bodyFamily}`;
+      pLines = wrapPlainLines(measureCtx, englishParenTitle, safeW * 0.94);
+    }
+
+    const storyFontPx = isDense
+      ? storyText.length > 310
+        ? u * 18.6
+        : u * 19.6
+      : u * 20.8;
+    const storyLineH = storyFontPx * (isDense ? 1.33 : 1.4);
+    const storyWrapped = storyText
+      ? wrapRichParagraph(measureCtx, storyText, safeW * 0.94, storyFontPx, bodyFamily, false)
+      : [];
+
+    const metaParts: string[] = [];
+    if (meta?.prepTime) metaParts.push(`${labels.prep}: ${meta.prepTime}`);
+    if (meta?.cookTime) metaParts.push(`${labels.cook}: ${meta.cookTime}`);
+    if (meta?.servings) metaParts.push(`${labels.servings}: ${meta.servings}`);
+    if (meta?.difficulty) metaParts.push(meta.difficulty);
+    const metaFontPx = u * (isDense ? 16.8 : 18.2);
+
+    // Estimate cursorY accurately to determine availColH
+    let estCursorY = safeTop + u * 4 + primaryLines.length * (dishFontPx * 1.12);
+    if (englishParenTitle) estCursorY += u * 3 + pLines.length * (parenFontPx * 1.15);
+    if (metaParts.length > 0) estCursorY += u * 5 + metaFontPx * 1.25;
+    estCursorY += u * (isDense ? 8 : 11) + u * (isDense ? 10 : 14);
+    if (storyText) estCursorY += storyWrapped.length * storyLineH + u * (isDense ? 10 : 14);
+    estCursorY += u * (isDense ? 12 : 16);
+
+    const colophonRuleY = safeBottom - u * 26;
+    const colMaxY = colophonRuleY - u * 14;
+    const colGap = u * 32;
+    const colW = (safeW - colGap) / 2;
+    const leftColX = safeLeft;
+    const rightColX = safeLeft + colW + colGap;
+    const colHeaderPx = u * (isDense ? 17.2 : 18.8);
+    const headerUnderlineYEst = estCursorY + colHeaderPx * 1.32;
+    const bodyStartYEst = headerUnderlineYEst + u * 14;
+    const availColH = Math.max(u * 120, colMaxY - bodyStartYEst);
+
+    const ingCandidates = [23.5, 22.0, 20.6, 19.4, 18.2, 17.0, 15.8].map((v) => v * u);
+    let chosenIngPx = 19.4 * u;
+    let ingWrappedItems: { lines: WrappedRichLine[]; h: number }[] = [];
+    let ingContentH = 0;
+
+    for (const fPx of ingCandidates) {
+      const lH = fPx * 1.33;
+      const baseGap = u * 8;
+      const items = ingredients.map((ing) => {
+        const lines = wrapRichParagraph(measureCtx, ing, colW - u * 22, fPx, bodyFamily, false);
+        return { lines, h: lines.length * lH };
+      });
+      const total =
+        items.reduce((acc, it) => acc + it.h, 0) + Math.max(0, items.length - 1) * baseGap;
+      chosenIngPx = fPx;
+      ingWrappedItems = items;
+      ingContentH = items.reduce((acc, it) => acc + it.h, 0);
+      if (total <= availColH) break;
+    }
+
+    const prepEntries: { kind: 'heading' | 'bullet' | 'step' | 'note'; text: string }[] = [];
+    for (const block of contentBlocks) {
+      if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') {
+        prepEntries.push({ kind: 'heading', text: block.content });
+      } else if (block.type === 'bullet') {
+        prepEntries.push({ kind: 'bullet', text: block.content });
+      } else if (block.type !== 'divider') {
+        const steps = splitNumberedSteps(block.content);
+        for (const st of steps) {
+          prepEntries.push({
+            kind: block.type === 'callout' || block.type === 'blockquote' ? 'note' : 'step',
+            text: st,
+          });
+        }
+      }
+    }
+
+    const prepCandidates = [22.5, 21.0, 19.8, 18.6, 17.5, 16.4, 15.2].map((v) => v * u);
+    let chosenPrepPx = 18.6 * u;
+    let prepWrappedItems: { kind: string; lines: WrappedRichLine[]; h: number }[] = [];
+    let prepContentH = 0;
+
+    for (const fPx of prepCandidates) {
+      const lH = fPx * 1.34;
+      const baseGap = u * 8;
+      const items = prepEntries.map((entry) => {
+        const isHead = entry.kind === 'heading';
+        const isNote = entry.kind === 'note';
+        const useFam = isHead ? headingFamily : bodyFamily;
+        const wrapW = entry.kind === 'bullet' ? colW - u * 18 : colW;
+        const lines = wrapRichParagraph(
+          measureCtx,
+          entry.text,
+          wrapW,
+          isHead ? fPx * 0.96 : fPx,
+          useFam,
+          isNote
+        );
+        return { kind: entry.kind, lines, h: lines.length * lH };
+      });
+      const total =
+        items.reduce((acc, it) => acc + it.h, 0) + Math.max(0, items.length - 1) * baseGap;
+      chosenPrepPx = fPx;
+      prepWrappedItems = items;
+      prepContentH = items.reduce((acc, it) => acc + it.h, 0);
+      if (total <= availColH) break;
+    }
+
+    return (ctx: CanvasRenderingContext2D) => {
       // 1. Warm Parchment Base + Illuminated Frame Background
       ctx.fillStyle = '#f5e7cf';
       ctx.fillRect(0, 0, widthPx, heightPx);
 
-      const frameImg = await loadCanvasImage(primaryRightBg?.url || IMPERIAL_RIGHT_PAGE_BG);
       if (frameImg) {
         ctx.save();
         ctx.globalAlpha = primaryRightBg?.opacity ?? 1;
@@ -1199,56 +1548,6 @@ export async function renderBookPageToPngBlob(
       }
 
       // Poster safe frame strictly between top banner (18.8%) and bottom motto (9.0%)
-      const safeLeft = widthPx * 0.09;
-      const safeRight = widthPx * 0.91;
-      const safeW = safeRight - safeLeft;
-      const safeTop = heightPx * 0.188;
-      const safeBottom = heightPx * 0.91;
-
-      const meta = ch.recipeMeta;
-      const ingredients = meta?.ingredients || [];
-      const storyText = meta?.story || ch.subtitle || '';
-
-      const rawBlocks = parseMarkdownBlocks(ch.content || '');
-      const contentBlocks = rawBlocks.filter((block, idx) => {
-        if (
-          idx === 0 &&
-          (block.type === 'h1' || block.type === 'h2') &&
-          /preparation|hazırlanışı|yapılışı|reçete/i.test(block.content)
-        ) {
-          return false;
-        }
-        return true;
-      });
-
-      const ingLinesEst = ingredients.reduce(
-        (sum, item) => sum + Math.max(1, Math.ceil(item.length / 29)),
-        0
-      );
-      const allStepsCountEstimate: string[] = [];
-      contentBlocks.forEach((b) => {
-        if (b.type === 'paragraph') {
-          allStepsCountEstimate.push(...splitNumberedSteps(b.content));
-        } else if (b.type !== 'divider') {
-          allStepsCountEstimate.push(b.content);
-        }
-      });
-      const prepLinesEst =
-        allStepsCountEstimate.reduce((sum, st) => sum + Math.max(1.2, Math.ceil(st.length / 32)), 0) +
-        Math.max(0, allStepsCountEstimate.length - 1) * 0.4;
-      const maxLoad = Math.max(ingLinesEst + ingredients.length * 0.35, prepLinesEst);
-      const isDense = maxLoad > 33 || (ch.content || '').length > 960;
-
-      const { primary: primaryDishTitle, paren: englishParenTitle } = splitDishTitle(ch.title);
-      const primaryLen = primaryDishTitle.length;
-
-      const dishFontPx =
-        primaryLen > 28
-          ? u * (isDense ? 27.5 : 29.5)
-          : primaryLen > 20
-          ? u * (isDense ? 30.5 : 32.8)
-          : u * (isDense ? 33.5 : 36.5);
-
       let cursorY = safeTop + u * 4;
 
       // Header 1: Dish Primary Name
@@ -1256,7 +1555,6 @@ export async function renderBookPageToPngBlob(
       ctx.textBaseline = 'top';
       ctx.fillStyle = '#1b273d';
       ctx.font = `700 ${dishFontPx}px ${headingFamily}`;
-      const primaryLines = wrapPlainLines(ctx, primaryDishTitle, safeW * 0.95);
       for (const line of primaryLines) {
         ctx.fillText(line, widthPx * 0.5, cursorY);
         cursorY += dishFontPx * 1.12;
@@ -1265,26 +1563,16 @@ export async function renderBookPageToPngBlob(
       // Header 1b: English Name in Parentheses
       if (englishParenTitle) {
         cursorY += u * 3;
-        const parenFontPx = u * (isDense ? 20 : 21.8);
         ctx.font = `italic 600 ${parenFontPx}px ${bodyFamily}`;
         ctx.fillStyle = '#764e23';
-        const pLines = wrapPlainLines(ctx, englishParenTitle, safeW * 0.94);
         for (const line of pLines) {
           ctx.fillText(line, widthPx * 0.5, cursorY);
           cursorY += parenFontPx * 1.15;
         }
       }
 
-      // Meta row
-      const metaParts: string[] = [];
-      if (meta?.prepTime) metaParts.push(`${labels.prep}: ${meta.prepTime}`);
-      if (meta?.cookTime) metaParts.push(`${labels.cook}: ${meta.cookTime}`);
-      if (meta?.servings) metaParts.push(`${labels.servings}: ${meta.servings}`);
-      if (meta?.difficulty) metaParts.push(meta.difficulty);
-
       if (metaParts.length > 0) {
         cursorY += u * 5;
-        const metaFontPx = u * (isDense ? 16.8 : 18.2);
         ctx.font = `500 ${metaFontPx}px ${bodyFamily}`;
         ctx.fillStyle = '#6b4d2b';
         ctx.fillText(metaParts.join('  ·  '), widthPx * 0.5, cursorY);
@@ -1306,20 +1594,6 @@ export async function renderBookPageToPngBlob(
 
       // Header 2: Dish Story
       if (storyText) {
-        const storyFontPx = isDense
-          ? storyText.length > 310
-            ? u * 18.6
-            : u * 19.6
-          : u * 20.8;
-        const storyLineH = storyFontPx * (isDense ? 1.33 : 1.4);
-        const storyWrapped = wrapRichParagraph(
-          ctx,
-          storyText,
-          safeW * 0.94,
-          storyFontPx,
-          bodyFamily,
-          false
-        );
         cursorY = drawWrappedRichLines(
           ctx,
           storyWrapped,
@@ -1344,16 +1618,6 @@ export async function renderBookPageToPngBlob(
       ctx.stroke();
       cursorY += u * (isDense ? 12 : 16);
 
-      // Closing colophon reserved at bottom
-      const colophonRuleY = safeBottom - u * 26;
-      const colMaxY = colophonRuleY - u * 14;
-
-      // Exact 50% / 50% Two Columns
-      const colGap = u * 32;
-      const colW = (safeW - colGap) / 2;
-      const leftColX = safeLeft;
-      const rightColX = safeLeft + colW + colGap;
-
       // Vertical center rule
       ctx.strokeStyle = 'rgba(180,138,78,0.48)';
       ctx.lineWidth = Math.max(1, u * 1.1);
@@ -1363,7 +1627,6 @@ export async function renderBookPageToPngBlob(
       ctx.stroke();
 
       // Column headers
-      const colHeaderPx = u * (isDense ? 17.2 : 18.8);
       ctx.textBaseline = 'top';
       ctx.textAlign = 'center';
       ctx.font = `700 ${colHeaderPx}px ${headingFamily}`;
@@ -1382,33 +1645,12 @@ export async function renderBookPageToPngBlob(
       ctx.stroke();
 
       const bodyStartY = headerUnderlineY + u * 14;
-      const availColH = Math.max(u * 120, colMaxY - bodyStartY);
-
-      // --- Adaptive fit + poster vertical distribution for LEFT COLUMN (Ingredients) ---
-      const ingCandidates = [23.5, 22.0, 20.6, 19.4, 18.2, 17.0, 15.8].map((v) => v * u);
-      let chosenIngPx = 19.4 * u;
-      let ingWrappedItems: { lines: WrappedRichLine[]; h: number }[] = [];
-      let ingContentH = 0;
-
-      for (const fPx of ingCandidates) {
-        const lH = fPx * 1.33;
-        const baseGap = u * 8;
-        const items = ingredients.map((ing) => {
-          const lines = wrapRichParagraph(ctx, ing, colW - u * 22, fPx, bodyFamily, false);
-          return { lines, h: lines.length * lH };
-        });
-        const total =
-          items.reduce((acc, it) => acc + it.h, 0) + Math.max(0, items.length - 1) * baseGap;
-        chosenIngPx = fPx;
-        ingWrappedItems = items;
-        ingContentH = items.reduce((acc, it) => acc + it.h, 0);
-        if (total <= availColH) break;
-      }
+      const actualAvailColH = Math.max(u * 120, colMaxY - bodyStartY);
 
       const ingLineH = chosenIngPx * 1.33;
       const ingGap =
         ingWrappedItems.length > 1
-          ? Math.max(u * 5, (availColH - ingContentH) / (ingWrappedItems.length - 1))
+          ? Math.max(u * 5, (actualAvailColH - ingContentH) / (ingWrappedItems.length - 1))
           : 0;
 
       let ingY = bodyStartY;
@@ -1430,59 +1672,10 @@ export async function renderBookPageToPngBlob(
         ingY += item.h + ingGap;
       }
 
-      // --- Adaptive fit + poster vertical distribution for RIGHT COLUMN (Preparation) ---
-      const prepEntries: { kind: 'heading' | 'bullet' | 'step' | 'note'; text: string }[] = [];
-      for (const block of contentBlocks) {
-        if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') {
-          prepEntries.push({ kind: 'heading', text: block.content });
-        } else if (block.type === 'bullet') {
-          prepEntries.push({ kind: 'bullet', text: block.content });
-        } else if (block.type !== 'divider') {
-          const steps = splitNumberedSteps(block.content);
-          for (const st of steps) {
-            prepEntries.push({
-              kind: block.type === 'callout' || block.type === 'blockquote' ? 'note' : 'step',
-              text: st,
-            });
-          }
-        }
-      }
-
-      const prepCandidates = [22.5, 21.0, 19.8, 18.6, 17.5, 16.4, 15.2].map((v) => v * u);
-      let chosenPrepPx = 18.6 * u;
-      let prepWrappedItems: { kind: string; lines: WrappedRichLine[]; h: number }[] = [];
-      let prepContentH = 0;
-
-      for (const fPx of prepCandidates) {
-        const lH = fPx * 1.34;
-        const baseGap = u * 8;
-        const items = prepEntries.map((entry) => {
-          const isHead = entry.kind === 'heading';
-          const isNote = entry.kind === 'note';
-          const useFam = isHead ? headingFamily : bodyFamily;
-          const wrapW = entry.kind === 'bullet' ? colW - u * 18 : colW;
-          const lines = wrapRichParagraph(
-            ctx,
-            entry.text,
-            wrapW,
-            isHead ? fPx * 0.96 : fPx,
-            useFam,
-            isNote
-          );
-          return { kind: entry.kind, lines, h: lines.length * lH };
-        });
-        const total =
-          items.reduce((acc, it) => acc + it.h, 0) + Math.max(0, items.length - 1) * baseGap;
-        chosenPrepPx = fPx;
-        prepWrappedItems = items;
-        prepContentH = items.reduce((acc, it) => acc + it.h, 0);
-        if (total <= availColH) break;
-      }
-
       const prepLineH = chosenPrepPx * 1.34;
       const prepGap =
         prepWrappedItems.length > 1
-          ? Math.max(u * 5, (availColH - prepContentH) / (prepWrappedItems.length - 1))
+          ? Math.max(u * 5, (actualAvailColH - prepContentH) / (prepWrappedItems.length - 1))
           : 0;
 
       let prepY = bodyStartY;
@@ -1566,26 +1759,38 @@ export async function renderBookPageToPngBlob(
         safeRight,
         colophonY
       );
-    } else {
-      // STANDARD CHAPTER PAGE
-      const ch = project.chapters[page.chapterIndex ?? 0];
-      if (!ch) throw new Error('Chapter not found');
+    };
+  }
 
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, widthPx, heightPx);
+  // STANDARD CHAPTER PAGE
+  const ch = project.chapters[page.chapterIndex ?? 0];
+  if (!ch) throw new Error('Chapter not found');
 
-      const bgImages = getBackgroundImagesForPage(images, page.pageNum, ch.id);
-      for (const bg of bgImages) {
-        const bgEl = await loadCanvasImage(bg.url);
-        if (bgEl) {
-          ctx.save();
-          ctx.globalAlpha = bg.opacity;
-          const bw = widthPx * (bg.scale / 100);
-          const bh = heightPx * (bg.scale / 100);
-          ctx.drawImage(bgEl, (widthPx - bw) / 2, (heightPx - bh) / 2, bw, bh);
-          ctx.restore();
-        }
+  const bgImages = getBackgroundImagesForPage(images, page.pageNum, ch.id);
+  const loadedBgEntries = await Promise.all(
+    bgImages.map(async (bg) => ({ bg, bgEl: await loadCanvasImage(bg.url) }))
+  );
+  const inlineImg = images.find(
+    (img) =>
+      (img.id === ch.assignedImageId || img.chapterId === ch.id) &&
+      (img.placement === 'inline-top' || img.placement === 'full-page')
+  );
+  const inlineImgEl = inlineImg ? await loadCanvasImage(inlineImg.url) : null;
+
+  return (ctx: CanvasRenderingContext2D) => {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, widthPx, heightPx);
+
+    for (const { bg, bgEl } of loadedBgEntries) {
+      if (bgEl) {
+        ctx.save();
+        ctx.globalAlpha = bg.opacity;
+        const bw = widthPx * (bg.scale / 100);
+        const bh = heightPx * (bg.scale / 100);
+        ctx.drawImage(bgEl, (widthPx - bw) / 2, (heightPx - bh) / 2, bw, bh);
+        ctx.restore();
       }
+    }
 
       const marginX = widthPx * 0.095;
       const innerW = widthPx - marginX * 2;
@@ -1643,20 +1848,12 @@ export async function renderBookPageToPngBlob(
       ctx.fillRect(marginX, y, u * 90, u * 3);
       y += u * 24;
 
-      const inlineImg = images.find(
-        (img) =>
-          (img.id === ch.assignedImageId || img.chapterId === ch.id) &&
-          (img.placement === 'inline-top' || img.placement === 'full-page')
-      );
-      if (inlineImg) {
-        const imgEl = await loadCanvasImage(inlineImg.url);
-        if (imgEl) {
-          const drawW = innerW * Math.min(1, inlineImg.scale / 100);
-          const drawH = Math.min(heightPx * 0.28, drawW * 0.56);
-          const drawX = marginX + (innerW - drawW) / 2;
-          drawImageCover(ctx, imgEl, drawX, y, drawW, drawH, inlineImg.posX, inlineImg.posY, 100);
-          y += drawH + u * 24;
-        }
+      if (inlineImg && inlineImgEl) {
+        const drawW = innerW * Math.min(1, inlineImg.scale / 100);
+        const drawH = Math.min(heightPx * 0.28, drawW * 0.56);
+        const drawX = marginX + (innerW - drawW) / 2;
+        drawImageCover(ctx, inlineImgEl, drawX, y, drawW, drawH, inlineImg.posX, inlineImg.posY, 100);
+        y += drawH + u * 24;
       }
 
       const maxContentY = heightPx * 0.9;
@@ -1716,7 +1913,27 @@ export async function renderBookPageToPngBlob(
         ctx.font = `400 ${u * 15}px ${bodyFamily}`;
         ctx.fillText(`${labels.page} ${page.pageNum}`, widthPx * 0.5, heightPx * 0.935);
       }
-    }
+  };
+}
+
+async function renderSingleCanvasPngBlob(
+  widthPx: number,
+  heightPx: number,
+  dpi: number,
+  drawPage: (ctx: CanvasRenderingContext2D) => void
+): Promise<Blob> {
+  const canvas = document.createElement('canvas');
+  canvas.width = widthPx;
+  canvas.height = heightPx;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not initialize 2D canvas context for PNG export.');
+  }
+
+  try {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    drawPage(ctx);
 
     const rawBlob: Blob = await new Promise((resolve, reject) => {
       canvas.toBlob((blob) => {
@@ -1733,10 +1950,132 @@ export async function renderBookPageToPngBlob(
     ) as ArrayBuffer;
     return new Blob([stampedArray], { type: 'image/png' });
   } finally {
-    // Release backing store memory immediately after encoding large 300 DPI canvases
     canvas.width = 0;
     canvas.height = 0;
   }
+}
+
+async function renderTiledPngBlob(
+  widthPx: number,
+  heightPx: number,
+  dpi: number,
+  drawPage: (ctx: CanvasRenderingContext2D) => void
+): Promise<Blob> {
+  const TILE_MAX_W = 4096;
+  const tileBaseW = Math.min(TILE_MAX_W, widthPx);
+  const bandH = Math.max(256, Math.min(1024, Math.floor(12_000_000 / widthPx)));
+  const tileCanvas = document.createElement('canvas');
+  tileCanvas.width = tileBaseW;
+  tileCanvas.height = bandH;
+  const tCtx = tileCanvas.getContext('2d', { willReadFrequently: true });
+  if (!tCtx) {
+    tileCanvas.width = 0;
+    tileCanvas.height = 0;
+    throw new Error('Could not initialize tile 2D canvas context.');
+  }
+
+  const rowStride = 1 + widthPx * 4;
+
+  try {
+    return await encodeRgbaBandsToPngBlob(
+      widthPx,
+      heightPx,
+      dpi,
+      bandH,
+      async (bandY, actualBandH, scanlines) => {
+        for (let tx = 0; tx < widthPx; tx += TILE_MAX_W) {
+          const tw = Math.min(TILE_MAX_W, widthPx - tx);
+          tCtx.setTransform(1, 0, 0, 1, 0, 0);
+          tCtx.clearRect(0, 0, tw, actualBandH);
+          tCtx.imageSmoothingEnabled = true;
+          tCtx.imageSmoothingQuality = 'medium';
+
+          tCtx.save();
+          tCtx.beginPath();
+          tCtx.rect(0, 0, tw, actualBandH);
+          tCtx.clip();
+          tCtx.translate(-tx, -bandY);
+          drawPage(tCtx);
+          tCtx.restore();
+
+          const imgData = tCtx.getImageData(0, 0, tw, actualBandH).data;
+          const tileRowBytes = tw * 4;
+          for (let r = 0; r < actualBandH; r++) {
+            const dstRowOff = r * rowStride;
+            if (tx === 0) {
+              scanlines[dstRowOff] = 0; // PNG filter type 0 (None)
+            }
+            const srcStart = r * tileRowBytes;
+            scanlines.set(
+              imgData.subarray(srcStart, srcStart + tileRowBytes),
+              dstRowOff + 1 + tx * 4
+            );
+          }
+        }
+        // Yield briefly between bands so browser UI & progress updates remain responsive
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    );
+  } finally {
+    tileCanvas.width = 0;
+    tileCanvas.height = 0;
+  }
+}
+
+/**
+ * Renders any single page of the book directly at its exact physical print pixel dimensions
+ * (e.g. 12000 × 18000 px for 40"×60" @ 300 DPI) with valid PNG `pHYs` 300 DPI metadata.
+ * Automatically uses tiled strip rendering + streaming deflate for poster dimensions beyond
+ * browser single-canvas limits (e.g. > 4096 px or > 16 MP), or if `canvas.toBlob` fails.
+ */
+export async function renderBookPageToPngBlob(
+  project: EbookProject,
+  page: ExportableBookPage,
+  allPages: ExportableBookPage[],
+  dpi: number = PRINT_DPI
+): Promise<Blob> {
+  const sizeSpec = getPageSizeSpec(project.layout.pageSize);
+  const { widthPx, heightPx } = getPixelDimensionsForDpi(sizeSpec, dpi);
+
+  await ensureFontsLoaded(project);
+
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = 1;
+  measureCanvas.height = 1;
+  const measureCtx = measureCanvas.getContext('2d');
+  if (!measureCtx) {
+    throw new Error('Could not initialize 2D canvas context for PNG export.');
+  }
+
+  let drawPage: (ctx: CanvasRenderingContext2D) => void;
+  try {
+    drawPage = await prepareBookPagePainter(
+      project,
+      page,
+      allPages,
+      widthPx,
+      heightPx,
+      dpi,
+      measureCtx
+    );
+  } finally {
+    measureCanvas.width = 0;
+    measureCanvas.height = 0;
+  }
+
+  if (
+    widthPx <= MAX_SINGLE_CANVAS_DIM &&
+    heightPx <= MAX_SINGLE_CANVAS_DIM &&
+    widthPx * heightPx <= MAX_SINGLE_CANVAS_PIXELS
+  ) {
+    try {
+      return await renderSingleCanvasPngBlob(widthPx, heightPx, dpi, drawPage);
+    } catch {
+      // Fallback transparently to tiled strip PNG encoder if browser refuses single-canvas toBlob
+    }
+  }
+
+  return await renderTiledPngBlob(widthPx, heightPx, dpi, drawPage);
 }
 
 export function downloadBlobFile(blob: Blob, filename: string): void {
